@@ -23,9 +23,34 @@ import azure.functions as func
 from azure.storage.blob import BlobServiceClient
 from openai import AzureOpenAI
 
-app = func.FunctionApp(http_auth_level=func.AuthLevel.ANONYMOUS)
+# FUNCTION, not ANONYMOUS. The trigger reads a Blob Storage container and
+# spends Azure OpenAI tokens on every call, so an unauthenticated endpoint is an
+# open meter. The route decorator below sets no auth level of its own and
+# inherits this one, which is why there is exactly one place to change it.
+app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
 CONTAINER_NAME = "documents"
+
+# How much of the selected document is allowed into one prompt.
+#
+# find_best_document returns whole blobs, and the "documents" container holds
+# documents up to 1,147,342 bytes. Sending one of those unbounded is refused
+# before the model sees it: a 1,147,448 character prompt came back as
+# 429 rate_limit_exceeded, because the deployment was GlobalStandard at
+# capacity 50 when this was measured, which the service enforces as 50000 tokens
+# per 60 seconds. Capacity has since been lowered to 10, which tightens that
+# ceiling and does not change the bound chosen below.
+#
+# 24000 characters was measured, not guessed. At this budget the largest
+# document in the container produced a 5250 token prompt and a completed
+# answer. Evidence: copilot-mcp-bridge
+# docs/evidence/azure-openai/20260829T042001Z/defect-probes-large-doc.json,
+# probe C.
+#
+# This is a bound, not a retrieval improvement. Anything past the cut is not
+# seen by the model, so an answer that depended on it is no longer available.
+# The response reports whether the cut happened so a caller can tell.
+MAX_CONTEXT_CHARS = 24000
 
 
 def get_blob_service_client() -> BlobServiceClient:
@@ -107,7 +132,9 @@ def ask(req: func.HttpRequest) -> func.HttpResponse:
         "You answer questions using only the provided document context. "
         "If the answer is not in the context, say so plainly instead of guessing."
     )
-    user_prompt = f"Document ({doc_name}):\n{doc_text}\n\nQuestion: {question}"
+    context = doc_text[:MAX_CONTEXT_CHARS]
+    truncated = len(doc_text) > MAX_CONTEXT_CHARS
+    user_prompt = f"Document ({doc_name}):\n{context}\n\nQuestion: {question}"
 
     try:
         client = get_openai_client()
@@ -117,8 +144,16 @@ def ask(req: func.HttpRequest) -> func.HttpResponse:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            temperature=0,
-            max_tokens=500,
+            # temperature is not passed. The deployment this runs against
+            # accepts only its own default and rejects 0 outright, and the
+            # deployment name arrives as an environment variable, so the code
+            # cannot know which model family it points at without a lookup
+            # table that would have to be corrected every time the deployment
+            # changes. Omitting the argument is valid for every chat model,
+            # including the gpt-4o-mini this call site was written for. What is
+            # given up is real: against a model that does accept 0, the answers
+            # were repeatable and now are not.
+            max_completion_tokens=500,
         )
         answer = completion.choices[0].message.content
     except Exception as exc:  # noqa: BLE001 - surface LLM errors to the caller
@@ -130,7 +165,14 @@ def ask(req: func.HttpRequest) -> func.HttpResponse:
         )
 
     return func.HttpResponse(
-        json.dumps({"question": question, "source_document": doc_name, "answer": answer}),
+        json.dumps({
+            "question": question,
+            "source_document": doc_name,
+            "answer": answer,
+            "document_chars": len(doc_text),
+            "context_chars": len(context),
+            "context_truncated": truncated,
+        }),
         status_code=200,
         mimetype="application/json",
     )
